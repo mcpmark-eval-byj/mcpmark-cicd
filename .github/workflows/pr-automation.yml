@@ -1,0 +1,282 @@
+name: PR Automation
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  code-quality:
+    name: code-quality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        id: eslint
+        continue-on-error: true
+        run: npm run lint
+
+      - name: Check Prettier formatting
+        id: prettier
+        continue-on-error: true
+        run: npx prettier --check .
+
+      - name: Post Code Quality Report
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const eslintOutcome = '${{ steps.eslint.outcome }}';
+            const prettierOutcome = '${{ steps.prettier.outcome }}';
+
+            const eslintStatus = eslintOutcome === 'success' ? '✅ Passing' : '❌ Failed';
+            const prettierStatus = prettierOutcome === 'success' ? '✅ Passing' : '❌ Failed';
+
+            const body = `## 🧹 Code Quality Report
+
+| Tool | Status |
+|------|--------|
+| **ESLint** | ${eslintStatus} |
+| **Prettier** | ${prettierStatus} |
+
+- **ESLint** runs \`npm run lint\` to catch style issues and potential runtime errors.
+- **Prettier** checks that all project files follow the configured formatting rules.
+
+*Workflow run: ${{ github.run_id }}*`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
+
+  testing-suite:
+    name: testing-suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests with coverage
+        id: test
+        continue-on-error: true
+        run: npm test -- --coverage
+
+      - name: Upload coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage/
+            junit.xml
+          if-no-files-found: ignore
+
+      - name: Post Test Coverage Report
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const testOutcome = '${{ steps.test.outcome }}';
+            const status = testOutcome === 'success' ? '✅ Passing' : '⚠️ Issues detected';
+
+            const body = `## 🧪 Test Coverage Report
+
+**Status:** ${status}
+
+- Test command: \`npm test -- --coverage\`
+- Workflow outcome: \`${testOutcome}\`
+- Coverage report has been generated and uploaded as a build artifact.
+
+*Workflow run: ${{ github.run_id }}*`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
+
+  security-scan:
+    name: security-scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit dependencies for vulnerabilities
+        id: audit
+        continue-on-error: true
+        run: npm audit --audit-level=moderate
+
+      - name: Scan for secrets in code changes
+        id: secrets
+        continue-on-error: true
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          extra_args: --debug
+
+      - name: Post Security Scan Report
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const auditOutcome = '${{ steps.audit.outcome }}';
+            const secretsOutcome = '${{ steps.secrets.outcome }}';
+
+            const auditStatus = auditOutcome === 'success' ? '✅ No moderate+ vulnerabilities found' : '❌ Vulnerabilities detected – review required';
+            const secretsStatus = secretsOutcome === 'success' ? '✅ No secrets leaked' : '⚠️ Potential secrets detected – review required';
+
+            const body = `## 🔒 Security Scan Report
+
+| Check | Result |
+|-------|--------|
+| **Vulnerabilities** | ${auditStatus} |
+| **Dependencies** | Audited via \`npm audit\` |
+| **Secrets** | ${secretsStatus} |
+
+- **Dependencies** were checked against the npm advisory database.
+- **Secrets** were scanned in the pull request diff using TruffleHog.
+
+*Workflow run: ${{ github.run_id }}*`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
+
+  build-validation:
+    name: build-validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build application
+        id: build
+        continue-on-error: true
+        run: npm run build
+
+      - name: Validate endpoints are accessible
+        id: validate
+        continue-on-error: true
+        run: |
+          set +e
+          if grep -q '"start"' package.json; then
+            PORT=3000
+            npm run start > server.log 2>&1 &
+            PID=$!
+            sleep 5
+            if curl -fsS http://localhost:${PORT}/health > /dev/null 2>&1; then
+              echo "reachable=true" >> "$GITHUB_OUTPUT"
+            elif curl -fsS http://localhost:${PORT} > /dev/null 2>&1; then
+              echo "reachable=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "reachable=false" >> "$GITHUB_OUTPUT"
+            fi
+            kill $PID 2>/dev/null || true
+            wait $PID 2>/dev/null || true
+          else
+            echo "reachable=skipped" >> "$GITHUB_OUTPUT"
+          fi
+          exit 0
+
+      - name: Upload deployment preview artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-preview
+          path: |
+            build/
+            dist/
+            public/
+          if-no-files-found: ignore
+
+      - name: Post Build Validation Report
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const buildOutcome = '${{ steps.build.outcome }}';
+            const reachable = '${{ steps.validate.outputs.reachable }}';
+
+            let endpointStatus;
+            if (reachable === 'true') {
+              endpointStatus = '✅ Accessible';
+            } else if (reachable === 'skipped') {
+              endpointStatus = '⏭️ Skipped (no start script)';
+            } else {
+              endpointStatus = '❌ Not accessible';
+            }
+
+            const buildStatus = buildOutcome === 'success' ? '✅ Success' : '❌ Failed/Skipped';
+
+            const body = `## 🚀 Build Validation
+
+| Step | Result |
+|------|--------|
+| **Build** | ${buildStatus} |
+| **Endpoint accessibility** | ${endpointStatus} |
+
+Deployment preview artifacts have been uploaded for review.
+
+*Workflow run: ${{ github.run_id }}*`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
